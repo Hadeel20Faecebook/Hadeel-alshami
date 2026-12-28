@@ -430,7 +430,7 @@
             savePostsCloud();
         };
 
-        setSyncBanner("جاري الاتصال بالسحابة...", true);
+        setSyncBanner("...", true);
 
         // جلب فوري مع تجميع التحديثات لتفادي تعليق المتصفح
         onSnapshot(profileDocRef, { includeMetadataChanges: false }, (snap) => {
