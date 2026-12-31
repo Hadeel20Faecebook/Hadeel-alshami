@@ -53,11 +53,11 @@
         .post-user-area { display: flex; gap: 10px; align-items: center; cursor: pointer; }
         .post-avatar { width: 40px; height: 40px; border-radius: 50%; object-fit: cover; background: #e4e6eb; }
         .post-info { font-size: 17px; font-weight: 700; color: #050505; }
-        .post-time { font-size: 12px; color: #65676b; font-weight: 500; }
+        .post-time { font-size: 16px; color: #65676b; font-weight: 500; }
         .globe-icon { color: #65676b; filter: grayscale(100%); font-size: 11px; vertical-align: middle; }
         .post-body { padding: 0 16px 12px; font-size: 16px; line-height: 1.5; color: #050505; word-break: break-word; font-weight: 500; }
         
-        .post-stats { display: flex; justify-content: space-between; padding: 10px 16px; font-size: 14px; color: #65676b; border-bottom: 1px solid #e4e6eb; font-weight: 600; align-items: center; }
+        .post-stats { display: flex; justify-content: space-between; padding: 10px 16px; font-size: 17px; color: #65676b; border-bottom: 1px solid #e4e6eb; font-weight: 600; align-items: center; }
         .post-stats span.clickable-comments:hover { text-decoration: underline; color: #0084ff; }
         .post-actions-bar { display: flex; justify-content: space-around; padding: 4px 0; }
         .post-action-btn { flex: 1; text-align: center; padding: 8px 0; color: #65676b; font-weight: 600; font-size: 14px; cursor: pointer; border-radius: 4px; display: flex; align-items: center; justify-content: center; gap: 8px; transition: background-color 0.2s; }
@@ -368,11 +368,6 @@
         const db = getFirestore(app);
         enableNetwork(db).catch(() => {});
 
-        // مسارات منفصلة:
-        // 1) بيانات الملف الشخصي: siteData/profile
-        // 2) فهرس ترتيب المنشورات (خفيف جداً): siteData/postsIndex
-        // 3) كل منشور في مسار منفصل: siteData/posts/items/{postId}
-        // 4) وسائط كل منشور في مسار منفصل: siteData/posts/items/{postId}/media/{mediaIndex}
         const profileDocRef = doc(db, "siteData", "profile");
         const postsIndexRef = doc(db, "siteData", "postsIndex");
         const postsItemsCol = collection(db, "siteData", "posts", "items");
@@ -386,6 +381,8 @@
         let lockClickCount = 0;
         let lockTimer = null;
         window.visibleRepliesMap = {};
+        let isSavingProfile = false;
+        let lastProfileSaveTime = 0;
 
         window.currentDeviceId = 'dev_' + Math.random().toString(36).substring(2, 11);
 
@@ -400,18 +397,32 @@
         window.visiblePostsLimit = 6;
         const postUnsubs = new Map();
 
+        function withCacheBust(url, version) {
+            if (!url || typeof url !== "string") return "";
+            if (url.startsWith("data:")) return url;
+            const sep = url.includes("?") ? "&" : "?";
+            return `${url}${sep}v=${version || Date.now()}`;
+        }
+
         async function saveProfileCloud() {
+            isSavingProfile = true;
+            const saveStamp = Date.now();
+            lastProfileSaveTime = saveStamp;
             try {
                 await setDoc(profileDocRef, {
                     accounts: window.accounts,
                     coverImgUrl: window.coverImgUrl || "",
                     bioText: window.bioText || " .....<br>",
                     activeStory: window.activeStory || { mediaUrl: "", mediaType: "", time: Date.now(), viewers: [] },
-                    updatedAt: Date.now()
-                }, { merge: true });
+                    updatedAt: saveStamp
+                });
             } catch (error) {
                 console.error("خطأ في حفظ بيانات الملف الشخصي على Firebase:", error);
-                alert("تعذر حفظ التعديلات على السحابة. تحقق من صلاحيات Firestore.");
+                alert("تعذر حفظ التعديلات على السحابة. تحقق من صلاحيات Firestore أو حجم الصورة.");
+            } finally {
+                setTimeout(() => {
+                    if (lastProfileSaveTime === saveStamp) isSavingProfile = false;
+                }, 400);
             }
         }
 
@@ -420,15 +431,15 @@
                 await setDoc(postsIndexRef, {
                     order: window.postOrderIds.map(String),
                     updatedAt: Date.now()
-                }, { merge: true });
+                });
             } catch (error) {
                 console.error("خطأ في حفظ فهرس المنشورات:", error);
             }
         }
 
-        // حفظ كل منشور في مسار منفصل + كل صورة/فيديو في مسار فرعي منفصل
         async function saveSinglePostCloud(post) {
             const postId = String(post.id);
+            const saveStamp = Date.now();
             const mediaFiles = Array.isArray(post.mediaFiles) ? post.mediaFiles : [];
             const mediaRefs = [];
 
@@ -440,17 +451,17 @@
                         index: i,
                         type: m.type || "image",
                         url: m.url,
-                        updatedAt: Date.now()
+                        updatedAt: saveStamp
                     });
                     mediaRefs.push({
                         index: i,
                         type: m.type || "image",
-                        path: `siteData/posts/items/${postId}/media/${i}`
+                        path: `siteData/posts/items/${postId}/media/${i}`,
+                        updatedAt: saveStamp
                     });
                 }
             }
 
-            // حذف بقايا الوسائط الزائدة إذا تم تقليل عدد الصور عند التعديل
             for (let j = mediaFiles.length; j < 10; j++) {
                 try {
                     await deleteDoc(doc(db, "siteData", "posts", "items", postId, "media", String(j)));
@@ -470,7 +481,7 @@
                 commentsCount: post.commentsCount || "0 تعليقات",
                 viewers: post.viewers || [],
                 comments: post.comments || [],
-                updatedAt: Date.now()
+                updatedAt: saveStamp
             };
 
             await setDoc(postDocRef, postPayload);
@@ -490,9 +501,9 @@
             await savePostsIndexCloud();
         }
 
-        async function hydratePostMedia(post) {
+        async function hydratePostMedia(post, forceReload = false) {
             if (!post) return post;
-            if (Array.isArray(post.mediaFiles) && post.mediaFiles.length > 0) return post;
+            if (!forceReload && Array.isArray(post.mediaFiles) && post.mediaFiles.length > 0) return post;
             if (!Array.isArray(post.mediaRefs) || post.mediaRefs.length === 0) {
                 post.mediaFiles = [];
                 return post;
@@ -503,7 +514,10 @@
                     const mSnap = await getDoc(doc(db, "siteData", "posts", "items", String(post.id), "media", String(refInfo.index)));
                     if (mSnap.exists()) {
                         const mData = mSnap.data();
-                        loaded.push({ url: mData.url || "", type: mData.type || refInfo.type || "image" });
+                        loaded.push({
+                            url: withCacheBust(mData.url || "", mData.updatedAt || post.updatedAt),
+                            type: mData.type || refInfo.type || "image"
+                        });
                     }
                 } catch (e) {
                     console.error("خطأ في جلب وسائط المنشور:", e);
@@ -522,7 +536,6 @@
         function subscribeToVisiblePosts() {
             const visibleIds = window.postOrderIds.slice(0, window.visiblePostsLimit).map(String);
 
-            // إلغاء اشتراكات المنشورات غير الظاهرة حالياً
             for (const [id, unsub] of postUnsubs.entries()) {
                 if (!visibleIds.includes(id)) {
                     unsub();
@@ -530,7 +543,6 @@
                 }
             }
 
-            // الاشتراك في كل منشور بمسار منفصل
             for (const id of visibleIds) {
                 if (postUnsubs.has(id)) continue;
                 const postDocRef = doc(postsItemsCol, id);
@@ -538,9 +550,13 @@
                     if (snap.exists()) {
                         const data = snap.data();
                         const existing = window.postsById[id] || {};
-                        const merged = { ...existing, ...data, id: data.id ?? id };
+                        const mediaChanged = JSON.stringify(existing.mediaRefs || []) !== JSON.stringify(data.mediaRefs || []) || (existing.updatedAt !== data.updatedAt);
+                        const merged = { ...data, id: data.id ?? id };
+                        if (!mediaChanged && Array.isArray(existing.mediaFiles) && existing.mediaFiles.length > 0) {
+                            merged.mediaFiles = existing.mediaFiles;
+                        }
                         window.postsById[id] = merged;
-                        await hydratePostMedia(merged);
+                        await hydratePostMedia(merged, mediaChanged);
                         syncPostsArray();
                         renderFeed();
                         if (window.currentPostIdForComment === id && document.getElementById('commentsModal').style.display === 'flex') {
@@ -567,8 +583,8 @@
             if (currentPost) await saveSinglePostCloud(currentPost);
         };
 
-        // جلب بيانات الملف الشخصي
         onSnapshot(profileDocRef, (snap) => {
+            if (isSavingProfile) return;
             if (snap.exists()) {
                 const data = snap.data();
                 if (Array.isArray(data.accounts) && data.accounts.length > 0) window.accounts = data.accounts;
@@ -588,13 +604,11 @@
             renderFeed();
         });
 
-        // جلب الفهرس الخفيف أولاً ثم الاشتراك في المنشورات الظاهرة فقط
         onSnapshot(postsIndexRef, async (snap) => {
             if (snap.exists()) {
                 const data = snap.data();
                 window.postOrderIds = Array.isArray(data.order) ? data.order.map(String) : [];
             } else {
-                // توافق خلفي إذا كان هناك مستند قديم siteData/posts
                 try {
                     const legacySnap = await getDoc(doc(db, "siteData", "posts"));
                     if (legacySnap.exists() && Array.isArray(legacySnap.data().items)) {
@@ -725,12 +739,13 @@
             let iconEl = document.getElementById(iconElementId);
             if (imgEl && iconEl) {
                 if (avatarUrl && avatarUrl.trim() !== "") {
-                    imgEl.src = avatarUrl;
+                    imgEl.src = "";
+                    imgEl.src = withCacheBust(avatarUrl, lastProfileSaveTime);
                     imgEl.style.display = 'block';
                     iconEl.style.display = 'none';
                     if (imgElementId === 'avatarImg') {
                         let ogImageTag = document.querySelector('meta[property="og:image"]');
-                        if (ogImageTag) ogImageTag.setAttribute('content', avatarUrl);
+                        if (ogImageTag && !avatarUrl.startsWith("data:")) ogImageTag.setAttribute('content', avatarUrl);
                     }
                 } else {
                     imgEl.src = "";
@@ -744,7 +759,8 @@
             let coverEl = document.getElementById('coverImg');
             if (coverEl) {
                 if (window.coverImgUrl && window.coverImgUrl.trim() !== "") {
-                    coverEl.src = window.coverImgUrl;
+                    coverEl.src = "";
+                    coverEl.src = withCacheBust(window.coverImgUrl, lastProfileSaveTime);
                     coverEl.style.display = 'block';
                 } else {
                     coverEl.src = "";
@@ -832,6 +848,7 @@
                     alert("حدث خطأ أثناء تحميل وضغط الصورة.");
                 }
             }
+            e.target.value = "";
         };
 
         window.targetAccountIdForAvatar = null;
@@ -853,6 +870,7 @@
                     alert("حدث خطأ أثناء تحميل وضغط الصورة.");
                 }
             }
+            e.target.value = "";
         };
 
         window.handleAccountClick = function(accountId) {
@@ -889,6 +907,7 @@
                     alert("حدث خطأ أثناء رفع الملف.");
                 }
             }
+            e.target.value = "";
         };
 
         window.handleStoryFileSelect = async function(e) {
@@ -905,6 +924,7 @@
                     alert("حدث خطأ أثناء رفع القصة.");
                 }
             }
+            e.target.value = "";
         };
 
         window.handleAvatarClick = function() {
@@ -954,7 +974,7 @@
                     vidEl.style.display = 'block';
                     imgEl.style.display = 'none';
                 } else {
-                    imgEl.src = window.activeStory.mediaUrl;
+                    imgEl.src = withCacheBust(window.activeStory.mediaUrl, window.activeStory.time);
                     imgEl.style.display = 'block';
                     vidEl.style.display = 'none';
                 }
@@ -1072,7 +1092,7 @@
         };
 
         window.openImageViewer = function(url) {
-            document.getElementById('fullImageView').src = url;
+            document.getElementById('fullImageView').src = withCacheBust(url, Date.now());
             window.history.pushState({ modal: 'imageViewerModal' }, '');
             document.getElementById('imageViewerModal').style.display = 'flex';
         };
@@ -1105,7 +1125,7 @@
             let currentViewsCount = post && post.viewers ? post.viewers.length : 1;
             let vAvatarEl = document.getElementById('videoViewerAvatar');
             if (author.avatar && author.avatar.trim() !== "") {
-                vAvatarEl.src = author.avatar;
+                vAvatarEl.src = withCacheBust(author.avatar, lastProfileSaveTime);
                 vAvatarEl.style.display = 'block';
             } else {
                 vAvatarEl.src = "";
@@ -1214,6 +1234,7 @@
                     alert("حدث خطأ أثناء رفع صورة الغلاف.");
                 }
             }
+            e.target.value = "";
         };
 
         window.openProfileSettings = function() {
@@ -1373,17 +1394,19 @@
 
         window.renderMediaFiles = function(mediaFiles, postId) {
             if (!mediaFiles || mediaFiles.length === 0) return '';
+            let currentPost = window.postsById[String(postId)];
+            let vKey = currentPost && currentPost.updatedAt ? currentPost.updatedAt : Date.now();
             if (mediaFiles.length === 1) {
                 let m = mediaFiles[0];
-                let currentPost = window.postsById[String(postId)];
                 let authorId = currentPost ? currentPost.authorId : 1;
                 let reactions = currentPost && currentPost.reactions ? currentPost.reactions : "5";
                 let reactionType = currentPost && currentPost.reactionType ? currentPost.reactionType : "😆";
                 let commentsCount = currentPost && currentPost.commentsCount ? currentPost.commentsCount : "0 تعليقات";
+                let mediaSrc = withCacheBust(m.url, vKey);
                 if (m.type === 'video') {
                     return `
-                        <div style="position:relative; width:100%; background:#000; cursor:pointer;" onclick="openVideoViewer('${m.url}', ${authorId}, '${reactions}', '${commentsCount}', '${postId}', '${reactionType}')">
-                            <video src="${m.url}" preload="metadata" controlslist="nodownload noplaybackrate" disablepictureinpicture oncontextmenu="return false;" style="width:100%; max-height:550px; object-fit:contain; display:block; pointer-events:none; background:#000;"></video>
+                        <div style="position:relative; width:100%; background:#000; cursor:pointer;" onclick="openVideoViewer('${mediaSrc}', ${authorId}, '${reactions}', '${commentsCount}', '${postId}', '${reactionType}')">
+                            <video src="${mediaSrc}" preload="metadata" controlslist="nodownload noplaybackrate" disablepictureinpicture oncontextmenu="return false;" style="width:100%; max-height:550px; object-fit:contain; display:block; pointer-events:none; background:#000;"></video>
                             <div style="position:absolute; top:50%; left:50%; transform:translate(-50%, -50%); background:rgba(0,0,0,0.6); width:60px; height:60px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:#fff; font-size:24px;">
                                 <i class="fa-solid fa-play" style="margin-left:3px;"></i>
                             </div>
@@ -1391,8 +1414,8 @@
                     `;
                 } else {
                     return `
-                        <div style="width:100%; background:#f9f9f9; display:flex; justify-content:center; align-items:center; overflow:hidden; cursor:pointer;" onclick="openImageViewer('${m.url}')">
-                            <img src="${m.url}" loading="lazy" decoding="async" style="width:100%; max-height:600px; object-fit:contain; display:block;" title="انقر لعرض الصورة بكامل دقتها">
+                        <div style="width:100%; background:#f9f9f9; display:flex; justify-content:center; align-items:center; overflow:hidden; cursor:pointer;" onclick="openImageViewer('${mediaSrc}')">
+                            <img src="${mediaSrc}" loading="lazy" decoding="async" style="width:100%; max-height:600px; object-fit:contain; display:block;" title="انقر لعرض الصورة بكامل دقتها">
                         </div>
                     `;
                 }
@@ -1404,11 +1427,11 @@
             else gridStyle += ' grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; height: 380px;';
             
             let itemsHtml = mediaFiles.slice(0, 4).map((m, idx) => {
-                let currentPost = window.postsById[String(postId)];
                 let authorId = currentPost ? currentPost.authorId : 1;
                 let reactions = currentPost && currentPost.reactions ? currentPost.reactions : "5";
                 let reactionType = currentPost && currentPost.reactionType ? currentPost.reactionType : "😆";
                 let commentsCount = currentPost && currentPost.commentsCount ? currentPost.commentsCount : "0 تعليقات";
+                let mediaSrc = withCacheBust(m.url, vKey);
                 
                 let extraOverlay = '';
                 if (idx === 3 && count > 4) {
@@ -1418,8 +1441,8 @@
                 if (count === 3 && idx === 0) itemStyle += ' grid-row: span 2;';
                 if (m.type === 'video') {
                     return `
-                        <div style="${itemStyle}" onclick="openVideoViewer('${m.url}', ${authorId}, '${reactions}', '${commentsCount}', '${postId}', '${reactionType}')">
-                            <video src="${m.url}" preload="metadata" controlslist="nodownload noplaybackrate" disablepictureinpicture oncontextmenu="return false;" style="width: 100%; height: 100%; object-fit: cover; display: block; pointer-events:none;"></video>
+                        <div style="${itemStyle}" onclick="openVideoViewer('${mediaSrc}', ${authorId}, '${reactions}', '${commentsCount}', '${postId}', '${reactionType}')">
+                            <video src="${mediaSrc}" preload="metadata" controlslist="nodownload noplaybackrate" disablepictureinpicture oncontextmenu="return false;" style="width: 100%; height: 100%; object-fit: cover; display: block; pointer-events:none;"></video>
                             <div style="position:absolute; top:50%; left:50%; transform:translate(-50%, -50%); background:rgba(0,0,0,0.6); width:40px; height:40px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:#fff; font-size:16px;">
                                 <i class="fa-solid fa-play" style="margin-left:2px;"></i>
                             </div>
@@ -1428,8 +1451,8 @@
                     `;
                 } else {
                     return `
-                        <div style="${itemStyle}" onclick="openImageViewer('${m.url}')">
-                            <img src="${m.url}" loading="lazy" decoding="async" style="width: 100%; height: 100%; object-fit: contain; display: block; background: #000;">
+                        <div style="${itemStyle}" onclick="openImageViewer('${mediaSrc}')">
+                            <img src="${mediaSrc}" loading="lazy" decoding="async" style="width: 100%; height: 100%; object-fit: contain; display: block; background: #000;">
                             ${extraOverlay}
                         </div>
                     `;
@@ -1458,7 +1481,8 @@
             feed.innerHTML = filteredPosts.map((p, index) => {
                 let author = window.accounts.find(a => a.id === p.authorId) || window.accounts[0];
                 let mediaFilesList = p.mediaFiles || (p.mediaUrl ? [{url: p.mediaUrl, type: p.mediaType}] : []);
-                let avatarHtml = author.avatar && author.avatar.trim() !== "" ? `<img src="${author.avatar}" class="post-avatar" loading="lazy" decoding="async">` : `<div class="post-avatar" style="background:#e4e6eb; display:flex; align-items:center; justify-content:center;"><i class="fa-solid fa-user" style="font-size:18px; color:#8a8d91;"></i></div>`;
+                let avatarSrc = author.avatar && author.avatar.trim() !== "" ? withCacheBust(author.avatar, lastProfileSaveTime) : "";
+                let avatarHtml = avatarSrc ? `<img src="${avatarSrc}" class="post-avatar" loading="lazy" decoding="async">` : `<div class="post-avatar" style="background:#e4e6eb; display:flex; align-items:center; justify-content:center;"><i class="fa-solid fa-user" style="font-size:18px; color:#8a8d91;"></i></div>`;
                 let lockedClass = p.isLocked ? ' locked-post' : '';
                 let lockedBadge = p.isLocked ? `<span style="background: #ff4500; color: #fff; font-size: 11px; padding: 2px 6px; border-radius: 4px; margin-right: 6px; font-weight: 700;"><i class="fa-solid fa-lock"></i> مقفل (مخفي عن الزوار)</span>` : '';
                 
@@ -1539,7 +1563,7 @@
 
             if (window.currentEditingPostId !== null) {
                 let post = window.postsById[window.currentEditingPostId];
-                if (post) await hydratePostMedia(post);
+                if (post) await hydratePostMedia(post, true);
                 titleEl.innerText = "تعديل المنشور";
                 submitBtn.innerText = "حفظ التعديلات";
                 textEl.value = post ? post.text : "";
@@ -1695,7 +1719,7 @@
                     let accObj = window.accounts.find(a => a.id === c.authorId) || { isVerified: c.authorName === "Hadeel AL-Shami", avatar: c.authorAvatar };
                     let currentAvatar = accObj.avatar || c.authorAvatar;
                     let repliesHtml = '';
-                    let commentAvatarHtml = currentAvatar && currentAvatar.trim() !== "" ? `<img src="${currentAvatar}" class="comment-avatar" onclick="handleAccountClick(${c.authorId || 1})">` : `<div class="comment-avatar" style="background:#e4e6eb; display:flex; align-items:center; justify-content:center; cursor:pointer;" onclick="handleAccountClick(${c.authorId || 1})"><i class="fa-solid fa-user" style="font-size:14px; color:#8a8d91;"></i></div>`;
+                    let commentAvatarHtml = currentAvatar && currentAvatar.trim() !== "" ? `<img src="${withCacheBust(currentAvatar, lastProfileSaveTime)}" class="comment-avatar" onclick="handleAccountClick(${c.authorId || 1})">` : `<div class="comment-avatar" style="background:#e4e6eb; display:flex; align-items:center; justify-content:center; cursor:pointer;" onclick="handleAccountClick(${c.authorId || 1})"><i class="fa-solid fa-user" style="font-size:14px; color:#8a8d91;"></i></div>`;
                     
                     if (c.replies && c.replies.length > 0) {
                         let key = `${postId}_${index}`;
@@ -1707,7 +1731,7 @@
                             let renderedReplies = c.replies.map((rep, repIndex) => {
                                 let repAcc = window.accounts.find(a => a.id === rep.authorId) || { isVerified: rep.authorName === "Hadeel AL-Shami", avatar: rep.authorAvatar };
                                 let repAvatar = repAcc.avatar || rep.authorAvatar;
-                                let repAvatarHtml = repAvatar && repAvatar.trim() !== "" ? `<img src="${repAvatar}" style="width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex-shrink: 0; cursor: pointer;" onclick="handleAccountClick(${rep.authorId || 1})">` : `<div style="width: 28px; height: 28px; border-radius: 50%; background:#e4e6eb; display:flex; align-items:center; justify-content:center; flex-shrink: 0; cursor: pointer;" onclick="handleAccountClick(${rep.authorId || 1})"><i class="fa-solid fa-user" style="font-size:12px; color:#8a8d91;"></i></div>`;
+                                let repAvatarHtml = repAvatar && repAvatar.trim() !== "" ? `<img src="${withCacheBust(repAvatar, lastProfileSaveTime)}" style="width: 28px; height: 28px; border-radius: 50%; object-fit: cover; flex-shrink: 0; cursor: pointer;" onclick="handleAccountClick(${rep.authorId || 1})">` : `<div style="width: 28px; height: 28px; border-radius: 50%; background:#e4e6eb; display:flex; align-items:center; justify-content:center; flex-shrink: 0; cursor: pointer;" onclick="handleAccountClick(${rep.authorId || 1})"><i class="fa-solid fa-user" style="font-size:12px; color:#8a8d91;"></i></div>`;
                                 return `
                                     <div style="display: flex; gap: 8px; margin-top: 10px; margin-right: 20px; align-items: flex-start;">
                                         ${repAvatarHtml}
